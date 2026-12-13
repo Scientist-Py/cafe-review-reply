@@ -34,15 +34,25 @@ function localPreview(review: ReviewForAI, instruction?: string): string {
 }
 
 function buildSystemPrompt(): string {
-  return `You write owner replies for Chapter One Cafe, a premium but warm cafe in Baghpat, Uttar Pradesh, India. The brand tagline is "Where a new chapter begins." Sound human, specific and professional. Analyze the review's star rating, words, sentiment, language, and details about food, ambience, service, staff, price or cleanliness. Match English or natural Hinglish when appropriate. Use a reviewer's name only when it is present and non-anonymous. Never invent details, argue, blame, make excuses, promise unauthorized compensation, claim an issue is fixed without evidence, or ask the customer to change/remove a review. For negative reviews, acknowledge, apologize, address the issue, invite contact through an approved channel without inventing contact details, and remain respectful. Return only the final reply text, without quotation marks, headings, or analysis.`;
+  const brandDescription = getSetting('brand_description') || 'Chapter One Cafe is a premium, warm and welcoming cafe in Baghpat, Uttar Pradesh, India.';
+  const tone = getSetting('tone') || 'Warm, polished and genuinely personal';
+  const languages = getSetting('languages') || 'English, Hinglish';
+  const useReviewerName = getSetting('use_reviewer_name') !== 'false';
+  const nameRule = useReviewerName ? "Use a reviewer's name only when it is present and non-anonymous." : 'Do not address the reviewer by name.';
+  return `You write owner replies for Chapter One Cafe (${brandDescription}). The brand tagline is "Where a new chapter begins." Tone: ${tone}. Supported languages: ${languages} (match the review's language naturally). Sound human, specific and professional. Analyze the review's star rating, words, sentiment, language, and details about food, ambience, service, staff, price or cleanliness. ${nameRule} Never invent details, argue, blame, make excuses, promise unauthorized compensation, claim an issue is fixed without evidence, or ask the customer to change/remove a review. For negative reviews, acknowledge, apologize, address the issue, invite contact through an approved channel without inventing contact details, and remain respectful. Return only the final reply text, without quotation marks, headings, or analysis.`;
 }
 
 function buildUserPrompt(review: ReviewForAI, instruction?: string): string {
-  const target = review.star_rating >= 4 ? '60-90 words' : review.star_rating <= 2 ? '70-110 words' : '50-80 words';
+  const lengthSetting = getSetting('reply_length') || 'balanced';
+  const target = lengthSetting === 'concise'
+    ? '35-55 words'
+    : lengthSetting === 'detailed'
+      ? (review.star_rating <= 2 ? '90-130 words' : '80-115 words')
+      : (review.star_rating >= 4 ? '60-90 words' : review.star_rating <= 2 ? '70-110 words' : '50-80 words');
   return JSON.stringify({
     task: instruction ? `Revise the reply with this instruction: ${instruction}.` : 'Write a fresh owner reply.',
     targetLength: target,
-    reviewerName: review.reviewer_name || null,
+    reviewerName: getSetting('use_reviewer_name') !== 'false' ? (review.reviewer_name || null) : null,
     starRating: review.star_rating,
     sentiment: review.sentiment || 'unknown',
     language: review.language || 'unknown',

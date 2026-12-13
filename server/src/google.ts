@@ -299,3 +299,76 @@ export function disconnectGoogle(): void {
     db.prepare('DELETE FROM google_accounts').run();
   })();
 }
+
+export function placesConfigured(): boolean {
+  return Boolean(process.env.GOOGLE_PLACES_API_KEY);
+}
+
+type PlacesReview = {
+  name?: string;
+  rating?: number;
+  text?: { text?: string; languageCode?: string };
+  originalText?: { text?: string; languageCode?: string };
+  authorAttribution?: { displayName?: string; photoUri?: string };
+  publishTime?: string;
+};
+
+export async function syncPlacesReviews(customQuery?: string): Promise<{ count: number; placeName: string; placeId: string }> {
+  const apiKey = process.env.GOOGLE_PLACES_API_KEY;
+  if (!apiKey) throw new Error('GOOGLE_PLACES_API_KEY is not configured. Add a Google Places API (New) key or use "+ Add review" to import reviews manually.');
+  const storedPlaceId = (getSetting('google_place_id') || process.env.GOOGLE_PLACE_ID || '').trim();
+  const query = (customQuery || getSetting('google_places_query') || 'Chapter One Cafe, Baghpat, Uttar Pradesh').trim();
+  const startedAt = now();
+  let place: { id?: string; displayName?: { text?: string }; formattedAddress?: string; reviews?: PlacesReview[] } | undefined;
+
+  if (storedPlaceId && !customQuery) {
+    const response = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(storedPlaceId)}`, {
+      headers: { 'X-Goog-Api-Key': apiKey, 'X-Goog-FieldMask': 'id,displayName,formattedAddress,reviews' }
+    });
+    const body = await response.json().catch(() => ({})) as any;
+    if (!response.ok) throw new Error(`Google Places API ${response.status}: ${body?.error?.message || response.statusText}`);
+    place = body;
+  } else {
+    const response = await fetch('https://places.googleapis.com/v1/places:searchText', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask': 'places.id,places.displayName,places.formattedAddress,places.reviews'
+      },
+      body: JSON.stringify({ textQuery: query, maxResultCount: 1 })
+    });
+    const body = await response.json().catch(() => ({})) as any;
+    if (!response.ok) throw new Error(`Google Places API ${response.status}: ${body?.error?.message || response.statusText}`);
+    place = body?.places?.[0];
+  }
+
+  if (!place?.id) throw new Error(`No Google Place found for "${query}". Try entering the exact Place ID in Settings.`);
+  const placeName = place.displayName?.text || query;
+  const reviews = Array.isArray(place.reviews) ? place.reviews : [];
+  const timestamp = now();
+  const upsert = db.prepare(`INSERT INTO reviews (google_review_id, google_location_name, reviewer_name, reviewer_photo_url, star_rating, review_text, review_created_at, review_updated_at, sentiment, language, reply_status, is_fixture, imported_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unanswered', 0, ?, ?)
+    ON CONFLICT(google_review_id) DO UPDATE SET reviewer_name=excluded.reviewer_name, reviewer_photo_url=excluded.reviewer_photo_url, star_rating=excluded.star_rating, review_text=excluded.review_text, review_created_at=excluded.review_created_at, sentiment=excluded.sentiment, language=excluded.language, updated_at=excluded.updated_at`);
+
+  for (const item of reviews) {
+    const rating = Math.max(1, Math.min(5, Math.round(Number(item.rating || 5))));
+    const reviewer = item.authorAttribution?.displayName || 'Google user';
+    const text = item.originalText?.text || item.text?.text || '';
+    const lang = item.originalText?.languageCode || item.text?.languageCode || 'en';
+    const createdAt = item.publishTime || timestamp;
+    const rawSuffix = item.name?.split('/').pop() || crypto.createHash('sha1').update(`${reviewer}|${createdAt}|${rating}|${text}`).digest('hex').slice(0, 16);
+    upsert.run(`places:${rawSuffix}`, `places:${place.id}`, reviewer, item.authorAttribution?.photoUri || null, rating, text, createdAt, createdAt, sentimentFor(rating), lang, timestamp, timestamp);
+  }
+
+  db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at').run('google_place_id', place.id, timestamp);
+  db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at').run('google_places_query', query, timestamp);
+  if (sheetsConfigured()) {
+    const syncedRows = db.prepare('SELECT * FROM reviews WHERE is_fixture=0 ORDER BY review_created_at DESC').all() as any[];
+    await upsertReviewsToSheets(syncedRows);
+    await upsertSettingsToSheets({ google_place_id: place.id, google_places_query: query });
+    await appendSyncLog({ startedAt, completedAt: now(), found: reviews.length, updated: reviews.length, status: 'completed' });
+  }
+  logAutomation('places_sync', 'success', `Synced ${reviews.length} latest reviews for ${placeName} via Places API.`);
+  return { count: reviews.length, placeName, placeId: place.id };
+}

@@ -10,10 +10,10 @@ import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
 import { db, getSetting, getSettings, setSetting, audit, logAutomation } from './db.js';
 import { countWords, generateReply, isSensitiveComplaint, testGroqConnection } from './ai.js';
-import { buildGoogleAuthUrl, disconnectGoogle, discoverLocations, ensureConfiguredAccount, finishGoogleOAuth, getGoogleStatus, listLocations, publishReply, restoreGoogleAccountFromCookie, sealGoogleCookiePayload, selectLocation, syncReviews } from './google.js';
+import { buildGoogleAuthUrl, disconnectGoogle, discoverLocations, ensureConfiguredAccount, finishGoogleOAuth, getGoogleStatus, listLocations, placesConfigured, publishReply, restoreGoogleAccountFromCookie, sealGoogleCookiePayload, selectLocation, syncPlacesReviews, syncReviews } from './google.js';
 import { createSession, isAuthenticated, requireAuth, revokeSession, verifyAdminPassword } from './security.js';
 import { startScheduler, triggerAutomation } from './scheduler.js';
-import { hydrateFromSheets, sheetsConfigured, upsertReviewsToSheets, upsertSettingsToSheets } from './sheets.js';
+import { appendReplyHistory, hydrateFromSheets, sheetsConfigured, upsertReviewsToSheets, upsertSettingsToSheets } from './sheets.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -204,9 +204,66 @@ app.post('/api/reviews/sync', async (_req, res) => {
   catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
 
-app.get('/api/settings', (_req, res) => res.json({ settings: getSettings(), google: getGoogleStatus(), locations: listLocations(), groqConfigured: Boolean(process.env.GROQ_API_KEY) }));
+app.post('/api/reviews/sync-places', async (req, res) => {
+  try {
+    const query = typeof req.body?.query === 'string' && req.body.query.trim() ? req.body.query.trim().slice(0, 160) : undefined;
+    const result = await syncPlacesReviews(query);
+    res.json({ ok: true, ...result });
+  } catch (error) { res.status(400).json({ error: safeError(error) }); }
+});
+
+app.post('/api/reviews/manual', async (req, res) => {
+  try {
+    const starRating = Number(req.body?.starRating);
+    if (!Number.isInteger(starRating) || starRating < 1 || starRating > 5) throw new Error('Star rating must be between 1 and 5.');
+    const reviewerName = typeof req.body?.reviewerName === 'string' && req.body.reviewerName.trim() ? req.body.reviewerName.trim().slice(0, 100) : 'Google user';
+    const reviewText = typeof req.body?.reviewText === 'string' ? req.body.reviewText.trim().slice(0, 1200) : '';
+    const timestamp = new Date().toISOString();
+    const reviewDate = typeof req.body?.reviewDate === 'string' && !Number.isNaN(Date.parse(req.body.reviewDate)) ? new Date(req.body.reviewDate).toISOString() : timestamp;
+    const sentiment = starRating >= 4 ? 'positive' : starRating <= 2 ? 'negative' : 'neutral';
+    const googleReviewId = `manual-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const inserted = db.prepare(`INSERT INTO reviews (google_review_id, google_location_name, reviewer_name, star_rating, review_text, review_created_at, review_updated_at, sentiment, language, reply_status, is_fixture, imported_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'en', 'unanswered', 0, ?, ?)`)
+      .run(googleReviewId, 'manual:chapter-one-cafe', reviewerName, starRating, reviewText, reviewDate, reviewDate, sentiment, timestamp, timestamp);
+    const created = findReview(Number(inserted.lastInsertRowid));
+    if (sheetsConfigured()) await upsertReviewsToSheets([created]);
+    logAutomation('manual_review_add', 'success', `Added review from ${reviewerName} (${starRating}★).`, created.id);
+    audit('manual_review_add', 'admin', 'review', String(created.id));
+    res.json({ ok: true, review: publicReview(created) });
+  } catch (error) { res.status(400).json({ error: safeError(error) }); }
+});
+
+app.post('/api/reviews/:id/mark-replied', async (req, res) => {
+  try {
+    const id = parseId(req.params.id);
+    const review = findReview(id);
+    if (!review) { res.status(404).json({ error: 'Review not found.' }); return; }
+    if (review.is_fixture) throw new Error('Test fixtures are local demo records and cannot be marked replied.');
+    const content = requiredText(req.body?.content, 'Write or generate the reply you posted before marking as replied.');
+    const timestamp = new Date().toISOString();
+    const previousReply = review.owner_reply_text || '';
+    const replyId = req.body?.replyId ? Number(req.body.replyId) : 0;
+    let savedReplyId = replyId;
+    if (replyId) {
+      db.prepare('UPDATE generated_replies SET content=?, word_count=?, status=?, updated_at=? WHERE id=? AND review_id=?').run(content, countWords(content), 'approved', timestamp, replyId, id);
+    } else {
+      const insertedReply = db.prepare('INSERT INTO generated_replies (review_id, content, model, word_count, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, content, 'manual-post', countWords(content), 'approved', timestamp, timestamp);
+      savedReplyId = Number(insertedReply.lastInsertRowid);
+    }
+    db.prepare('INSERT INTO published_replies (review_id, generated_reply_id, google_reply_text, verification_state, google_state, attempted_at, verified_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, savedReplyId || null, content, 'approved', 'MANUAL', timestamp, timestamp);
+    db.prepare('UPDATE reviews SET owner_reply_text=?, owner_reply_updated_at=?, owner_reply_state=?, reply_status=?, error_message=NULL, updated_at=? WHERE id=?').run(content, timestamp, 'MANUAL', 'replied', timestamp, id);
+    if (sheetsConfigured()) {
+      await upsertReviewsToSheets([findReview(id)]);
+      await appendReplyHistory({ reviewId: review.google_review_id, previousReply, newReply: content, actionType: 'manual_publish', actionStatus: 'approved', performedBy: 'admin' });
+    }
+    logAutomation('mark_replied', 'success', 'Marked reply as posted manually on Google.', id);
+    audit('mark_replied', 'admin', 'review', String(id), { replyId: savedReplyId });
+    res.json({ ok: true, review: publicReview(findReview(id)) });
+  } catch (error) { res.status(400).json({ error: safeError(error) }); }
+});
+
+app.get('/api/settings', (_req, res) => res.json({ settings: getSettings(), google: getGoogleStatus(), locations: listLocations(), groqConfigured: Boolean(process.env.GROQ_API_KEY), placesConfigured: placesConfigured() }));
 app.patch('/api/settings', async (req, res) => {
-  const allowed = ['brand_description', 'tone', 'languages', 'reply_length', 'use_reviewer_name', 'polling_interval_minutes', 'auto_publish_positive', 'auto_publish_neutral', 'negative_requires_approval', 'batch_size', 'test_mode', 'groq_model', 'groq_temperature', 'groq_max_tokens'];
+  const allowed = ['brand_description', 'tone', 'languages', 'reply_length', 'use_reviewer_name', 'polling_interval_minutes', 'auto_publish_positive', 'auto_publish_neutral', 'negative_requires_approval', 'batch_size', 'test_mode', 'groq_model', 'groq_temperature', 'groq_max_tokens', 'google_place_id', 'google_places_query'];
   const updates = req.body && typeof req.body === 'object' ? req.body : {};
   for (const key of allowed) if (typeof updates[key] === 'string') setSetting(key, updates[key]);
   audit('settings_update', 'admin', 'settings');

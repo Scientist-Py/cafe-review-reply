@@ -235,7 +235,9 @@ const defaultSettings: Record<string, string> = {
   test_mode: 'true',
   groq_model: process.env.GROQ_MODEL || 'openai/gpt-oss-20b',
   groq_temperature: '0.7',
-  groq_max_tokens: '240'
+  groq_max_tokens: '240',
+  google_place_id: process.env.GOOGLE_PLACE_ID || '',
+  google_places_query: 'Chapter One Cafe, Baghpat, Uttar Pradesh'
 };
 
 const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)');
