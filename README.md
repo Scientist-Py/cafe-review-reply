@@ -31,15 +31,18 @@ This repository deploys as one Vercel project. The Vite output is `client/dist`;
 
 Vercel cannot safely persist an OAuth refresh token between serverless invocations, and secrets must not be written to Google Sheets. For this single-cafe deployment, complete Google OAuth once in a controlled setup environment and add the resulting offline token as the encrypted Vercel environment variable `GOOGLE_REFRESH_TOKEN`. The app then refreshes access tokens server-side.
 
-## Google Sheets setup
+## Google Sheets via Apps Script
 
-1. In Google Cloud Console, create a service account and enable the Google Sheets API.
-2. Copy the service account email into `GOOGLE_SERVICE_ACCOUNT_EMAIL`.
-3. Create a spreadsheet and share it with that service account email as Editor.
-4. Copy the spreadsheet ID into `GOOGLE_SHEETS_SPREADSHEET_ID`.
-5. Add the private key as `GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY` in Vercel. Preserve newlines or use `\\n` escapes; the backend normalizes them.
+The backend uses a Google Apps Script Web App as the Sheets bridge. No service account is required.
 
-The backend creates and maintains four tabs: `Reviews`, `Reply History`, `Settings`, and `Sync Logs`. Review rows are upserted by `review_id`; history and logs are append-only. Service account keys, OAuth refresh tokens and Groq keys are never written to Sheets.
+1. Open the target Google Sheet and create an Apps Script project from Extensions → Apps Script.
+2. Copy `google-apps-script/Code.gs` into the Apps Script editor.
+3. In Apps Script Project Settings → Script Properties, add `CHAPTER_ONE_APPS_SCRIPT_SECRET` with a long random value.
+4. Deploy → New deployment → Web app, execute as yourself, and allow access to anyone with the link.
+5. Put the deployed Web App URL in Vercel as `GOOGLE_APPS_SCRIPT_URL`.
+6. Put the same secret in Vercel as `GOOGLE_APPS_SCRIPT_SECRET`.
+
+The script creates and maintains four tabs: `Reviews`, `Reply History`, `Settings`, and `Sync Logs`. Review rows are upserted by `review_id`; history and logs are append-only. OAuth refresh tokens and Groq keys are never written to Sheets.
 
 ## Live Google setup
 
