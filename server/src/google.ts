@@ -49,26 +49,59 @@ export function googleConfigured(): boolean {
 
 export function buildGoogleAuthUrl(state: string): string {
   const client = oauthClient();
-  return client.generateAuthUrl({ access_type: 'offline', prompt: 'consent', scope: [scope], state });
+  return client.generateAuthUrl({ access_type: 'offline', prompt: 'consent', scope: [scope, 'https://www.googleapis.com/auth/userinfo.email'], state });
 }
 
-export async function finishGoogleOAuth(code: string): Promise<void> {
+export function sealGoogleCookiePayload(refreshToken: string, email: string | null): string {
+  return encrypt(JSON.stringify({ refreshToken, email }));
+}
+
+export function restoreGoogleAccountFromCookie(cookieValue: string | undefined): void {
+  if (!cookieValue || process.env.GOOGLE_REFRESH_TOKEN) return;
+  const existing = db.prepare('SELECT id, refresh_token_encrypted FROM google_accounts ORDER BY updated_at DESC LIMIT 1').get() as { id: number; refresh_token_encrypted?: string } | undefined;
+  if (existing?.refresh_token_encrypted) return;
+  try {
+    const parsed = JSON.parse(decrypt(cookieValue)) as { refreshToken?: string; email?: string | null };
+    if (!parsed?.refreshToken) return;
+    const timestamp = now();
+    if (existing?.id) {
+      db.prepare('UPDATE google_accounts SET email=COALESCE(?, email), refresh_token_encrypted=?, status=?, updated_at=? WHERE id=?').run(parsed.email || null, encrypt(parsed.refreshToken), 'connected', timestamp, existing.id);
+    } else {
+      db.prepare('INSERT INTO google_accounts (google_account_name, email, refresh_token_encrypted, scopes, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(`oauth:${parsed.email || 'connected'}`, parsed.email || null, encrypt(parsed.refreshToken), scope, 'connected', timestamp, timestamp);
+    }
+  } catch { /* Ignore invalid or expired cookie payloads. */ }
+}
+
+export async function finishGoogleOAuth(code: string): Promise<{ refreshToken: string | null; email: string | null; discoveryError?: string }> {
   const client = oauthClient();
   const { tokens } = await client.getToken(code);
   client.setCredentials(tokens);
-  const oauth2 = google.oauth2({ version: 'v2', auth: client });
-  const profile = await oauth2.userinfo.get();
-  const accountName = `oauth:${profile.data.id || profile.data.email || 'connected'}`;
+  let profileId = '';
+  let profileEmail: string | null = null;
+  try {
+    const oauth2 = google.oauth2({ version: 'v2', auth: client });
+    const profile = await oauth2.userinfo.get();
+    profileId = profile.data.id || '';
+    profileEmail = profile.data.email || null;
+  } catch { /* Proceed even if userinfo scope was omitted or unavailable. */ }
+  const accountName = `oauth:${profileId || profileEmail || 'connected'}`;
   const timestamp = now();
-  const existing = db.prepare('SELECT id FROM google_accounts WHERE google_account_name = ?').get(accountName) as { id: number } | undefined;
+  const existing = db.prepare('SELECT id, refresh_token_encrypted FROM google_accounts WHERE google_account_name = ?').get(accountName) as { id: number; refresh_token_encrypted?: string } | undefined;
   let accountId = existing?.id;
   if (accountId) {
-    db.prepare('UPDATE google_accounts SET email=?, access_token_encrypted=?, refresh_token_encrypted=COALESCE(?, refresh_token_encrypted), token_expiry=?, scopes=?, status=?, updated_at=? WHERE id=?').run(profile.data.email || null, tokens.access_token ? encrypt(tokens.access_token) : null, tokens.refresh_token ? encrypt(tokens.refresh_token) : null, tokens.expiry_date ? new Date(tokens.expiry_date).toISOString() : null, (tokens.scope || scope), 'connected', timestamp, accountId);
+    db.prepare('UPDATE google_accounts SET email=COALESCE(?, email), access_token_encrypted=?, refresh_token_encrypted=COALESCE(?, refresh_token_encrypted), token_expiry=?, scopes=?, status=?, updated_at=? WHERE id=?').run(profileEmail, tokens.access_token ? encrypt(tokens.access_token) : null, tokens.refresh_token ? encrypt(tokens.refresh_token) : null, tokens.expiry_date ? new Date(tokens.expiry_date).toISOString() : null, (tokens.scope || scope), 'connected', timestamp, accountId);
   } else {
-    const result = db.prepare('INSERT INTO google_accounts (google_account_name, email, access_token_encrypted, refresh_token_encrypted, token_expiry, scopes, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(accountName, profile.data.email || null, tokens.access_token ? encrypt(tokens.access_token) : null, tokens.refresh_token ? encrypt(tokens.refresh_token) : null, tokens.expiry_date ? new Date(tokens.expiry_date).toISOString() : null, (tokens.scope || scope), 'connected', timestamp, timestamp);
+    const result = db.prepare('INSERT INTO google_accounts (google_account_name, email, access_token_encrypted, refresh_token_encrypted, token_expiry, scopes, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(accountName, profileEmail, tokens.access_token ? encrypt(tokens.access_token) : null, tokens.refresh_token ? encrypt(tokens.refresh_token) : null, tokens.expiry_date ? new Date(tokens.expiry_date).toISOString() : null, (tokens.scope || scope), 'connected', timestamp, timestamp);
     accountId = Number(result.lastInsertRowid);
   }
-  await discoverLocations(accountId);
+  const effectiveRefreshToken = tokens.refresh_token || (existing?.refresh_token_encrypted ? decrypt(existing.refresh_token_encrypted) : null);
+  let discoveryError: string | undefined;
+  try {
+    await discoverLocations(accountId);
+  } catch (error) {
+    discoveryError = error instanceof Error ? error.message : 'Unable to discover Business Profile locations.';
+  }
+  return { refreshToken: effectiveRefreshToken, email: profileEmail, discoveryError };
 }
 
 export function ensureConfiguredAccount(): any {
@@ -104,7 +137,7 @@ async function googleFetch(url: string, init: RequestInit = {}, retry = true): P
   const account = await getAccount();
   const token = await accessToken(account);
   const response = await fetch(url, { ...init, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(init.headers || {}) } });
-  if (response.status === 401 && retry && account.refresh_token_encrypted) {
+  if (response.status === 401 && retry && (account.refresh_token_encrypted || process.env.GOOGLE_REFRESH_TOKEN)) {
     db.prepare('UPDATE google_accounts SET token_expiry=? WHERE id=?').run(new Date(0).toISOString(), account.id);
     return googleFetch(url, init, false);
   }

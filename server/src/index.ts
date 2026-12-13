@@ -10,7 +10,7 @@ import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
 import { db, getSetting, getSettings, setSetting, audit, logAutomation } from './db.js';
 import { countWords, generateReply, isSensitiveComplaint, testGroqConnection } from './ai.js';
-import { buildGoogleAuthUrl, disconnectGoogle, discoverLocations, ensureConfiguredAccount, finishGoogleOAuth, getGoogleStatus, listLocations, publishReply, selectLocation, syncReviews } from './google.js';
+import { buildGoogleAuthUrl, disconnectGoogle, discoverLocations, ensureConfiguredAccount, finishGoogleOAuth, getGoogleStatus, listLocations, publishReply, restoreGoogleAccountFromCookie, sealGoogleCookiePayload, selectLocation, syncReviews } from './google.js';
 import { createSession, isAuthenticated, requireAuth, revokeSession, verifyAdminPassword } from './security.js';
 import { startScheduler, triggerAutomation } from './scheduler.js';
 import { hydrateFromSheets, sheetsConfigured, upsertReviewsToSheets, upsertSettingsToSheets } from './sheets.js';
@@ -68,7 +68,10 @@ app.get('/api/cron/sync', async (req, res) => {
 });
 
 app.use('/api', requireAuth);
-app.use('/api', (_req, _res, next) => { hydrateFromSheets().then(() => next()).catch(next); });
+app.use('/api', (req, _res, next) => {
+  restoreGoogleAccountFromCookie(req.cookies?.chapter_one_google);
+  hydrateFromSheets().then(() => next()).catch(next);
+});
 
 app.get('/api/dashboard', (_req, res) => {
   const stats = db.prepare(`SELECT COUNT(*) as total, ROUND(AVG(star_rating), 1) as average, SUM(CASE WHEN reply_status='unanswered' THEN 1 ELSE 0 END) as unanswered, SUM(CASE WHEN reply_status='replied' THEN 1 ELSE 0 END) as replied, SUM(CASE WHEN reply_status='pending' THEN 1 ELSE 0 END) as pending, SUM(CASE WHEN reply_status='failed' THEN 1 ELSE 0 END) as failed FROM reviews`).get() as any;
@@ -224,12 +227,26 @@ app.get('/api/google/callback', async (req, res) => {
   const expected = req.cookies?.google_oauth_state;
   const received = typeof req.query.state === 'string' ? req.query.state : '';
   try {
+    if (typeof req.query.error === 'string') throw new Error(`Google denied authorization: ${req.query.error}`);
     if (!expected || expected !== received) throw new Error('Google OAuth state validation failed.');
     if (typeof req.query.code !== 'string') throw new Error('Google did not return an authorization code.');
-    await finishGoogleOAuth(req.query.code);
-    res.clearCookie('google_oauth_state');
-    res.redirect(`${clientOrigin}/settings?google=connected`);
-  } catch (error) { res.redirect(`${clientOrigin}/settings?google_error=${encodeURIComponent(safeError(error).slice(0, 180))}`); }
+    const result = await finishGoogleOAuth(req.query.code);
+    res.clearCookie('google_oauth_state', { path: '/' });
+    if (result.refreshToken) {
+      res.cookie('chapter_one_google', sealGoogleCookiePayload(result.refreshToken, result.email), {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+        maxAge: 30 * 24 * 60 * 60 * 1000,
+        path: '/'
+      });
+    }
+    const warning = result.discoveryError ? `&google_warning=${encodeURIComponent(result.discoveryError.slice(0, 180))}` : '';
+    res.redirect(`${clientOrigin}/settings?google=connected${warning}`);
+  } catch (error) {
+    console.error('Google OAuth callback error:', error);
+    res.redirect(`${clientOrigin}/settings?google_error=${encodeURIComponent(safeError(error).slice(0, 180))}`);
+  }
 });
 app.get('/api/google/locations', (_req, res) => res.json({ locations: listLocations() }));
 app.post('/api/google/discover', async (_req, res) => {
@@ -252,7 +269,7 @@ app.post('/api/google/select-location', async (req, res) => {
   }
   catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
-app.post('/api/google/disconnect', async (_req, res) => { disconnectGoogle(); if (sheetsConfigured()) await upsertSettingsToSheets({ google_selected_location: '', google_business_locations: '[]' }); audit('google_disconnect', 'admin'); res.json({ google: getGoogleStatus(), locations: [] }); });
+app.post('/api/google/disconnect', async (_req, res) => { disconnectGoogle(); res.clearCookie('chapter_one_google', { path: '/' }); if (sheetsConfigured()) await upsertSettingsToSheets({ google_selected_location: '', google_business_locations: '[]' }); audit('google_disconnect', 'admin'); res.json({ google: getGoogleStatus(), locations: [] }); });
 
 app.post('/api/automation/toggle', async (req, res) => {
   try {
