@@ -7,8 +7,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(here, '..', '..');
 const configuredPath = process.env.DATABASE_PATH || '.data/chapter-one.db';
 const databasePath = path.isAbsolute(configuredPath) ? configuredPath : path.resolve(projectRoot, configuredPath);
+const filesystemPersistence = process.env.VERCEL !== '1';
 
-fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+if (filesystemPersistence) fs.mkdirSync(path.dirname(databasePath), { recursive: true });
 
 class SqliteStore {
   private database: SqlJsDatabase;
@@ -17,7 +18,7 @@ class SqliteStore {
   constructor(database: SqlJsDatabase) { this.database = database; }
 
   private persist(): void {
-    if (this.transactionDepth > 0) return;
+    if (this.transactionDepth > 0 || !filesystemPersistence) return;
     fs.writeFileSync(databasePath, Buffer.from(this.database.export()));
   }
 
@@ -75,8 +76,11 @@ class SqliteStore {
   }
 }
 
-const SQL = await initSqlJs({ locateFile: (file) => path.resolve(projectRoot, 'node_modules', 'sql.js', 'dist', file) });
-const fileBytes = fs.existsSync(databasePath) ? new Uint8Array(fs.readFileSync(databasePath)) : undefined;
+const SQL = await initSqlJs({ locateFile: (file) => {
+  const candidates = [path.resolve(process.cwd(), 'node_modules', 'sql.js', 'dist', file), path.resolve(projectRoot, 'node_modules', 'sql.js', 'dist', file)];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0];
+} });
+const fileBytes = filesystemPersistence && fs.existsSync(databasePath) ? new Uint8Array(fs.readFileSync(databasePath)) : undefined;
 export const db = new SqliteStore(new SQL.Database(fileBytes));
 db.pragma('foreign_keys = ON');
 
@@ -144,6 +148,7 @@ db.exec(`
     sentiment TEXT NOT NULL DEFAULT 'neutral',
     language TEXT,
     reply_status TEXT NOT NULL DEFAULT 'unanswered',
+    error_message TEXT,
     is_fixture INTEGER NOT NULL DEFAULT 0,
     imported_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -210,6 +215,8 @@ db.exec(`
   );
 `);
 
+try { db.exec('ALTER TABLE reviews ADD COLUMN error_message TEXT'); } catch { /* Existing local database already has the column. */ }
+
 const now = () => new Date().toISOString();
 
 const defaultSettings: Record<string, string> = {
@@ -235,7 +242,7 @@ const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value, up
 for (const [key, value] of Object.entries(defaultSettings)) insertSetting.run(key, value, now());
 
 function seedDemoData() {
-  if (process.env.SEED_DEMO_DATA === 'false') return;
+  if (!filesystemPersistence || process.env.SEED_DEMO_DATA === 'false') return;
   const existing = db.prepare('SELECT COUNT(*) as count FROM reviews WHERE is_fixture = 1').get() as { count: number };
   if (existing.count > 0) return;
 

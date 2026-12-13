@@ -9,3 +9,4 @@ server/dist/
 *.db-wal
 .data/
 !.data/.gitkeep
+.vercel/

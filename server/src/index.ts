@@ -10,9 +10,10 @@ import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
 import { db, getSetting, getSettings, setSetting, audit, logAutomation } from './db.js';
 import { countWords, generateReply, isSensitiveComplaint, testGroqConnection } from './ai.js';
-import { buildGoogleAuthUrl, disconnectGoogle, discoverLocations, finishGoogleOAuth, getGoogleStatus, listLocations, publishReply, selectLocation, syncReviews } from './google.js';
+import { buildGoogleAuthUrl, disconnectGoogle, discoverLocations, ensureConfiguredAccount, finishGoogleOAuth, getGoogleStatus, listLocations, publishReply, selectLocation, syncReviews } from './google.js';
 import { createSession, isAuthenticated, requireAuth, revokeSession, verifyAdminPassword } from './security.js';
 import { startScheduler, triggerAutomation } from './scheduler.js';
+import { hydrateFromSheets, sheetsConfigured, upsertReviewsToSheets, upsertSettingsToSheets } from './sheets.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -55,7 +56,19 @@ app.post('/api/auth/login', (req, res) => {
 });
 app.post('/api/auth/logout', (req, res) => { revokeSession(req, res); res.json({ ok: true }); });
 
+app.get('/api/cron/sync', async (req, res) => {
+  const expected = process.env.CRON_SECRET;
+  const received = req.headers.authorization?.replace(/^Bearer\s+/i, '') || req.headers['x-cron-secret'];
+  if (!expected || received !== expected) { res.status(401).json({ error: 'Invalid cron authorization.' }); return; }
+  try {
+    await hydrateFromSheets(true);
+    const result = await syncReviews();
+    res.json({ ok: true, ...result });
+  } catch (error) { res.status(500).json({ error: safeError(error) }); }
+});
+
 app.use('/api', requireAuth);
+app.use('/api', (_req, _res, next) => { hydrateFromSheets().then(() => next()).catch(next); });
 
 app.get('/api/dashboard', (_req, res) => {
   const stats = db.prepare(`SELECT COUNT(*) as total, ROUND(AVG(star_rating), 1) as average, SUM(CASE WHEN reply_status='unanswered' THEN 1 ELSE 0 END) as unanswered, SUM(CASE WHEN reply_status='replied' THEN 1 ELSE 0 END) as replied, SUM(CASE WHEN reply_status='pending' THEN 1 ELSE 0 END) as pending, SUM(CASE WHEN reply_status='failed' THEN 1 ELSE 0 END) as failed FROM reviews`).get() as any;
@@ -112,13 +125,14 @@ app.post('/api/reviews/:id/generate', async (req, res) => {
     const generated = await generateReply(review, instruction);
     const timestamp = new Date().toISOString();
     const result = db.prepare('INSERT INTO generated_replies (review_id, content, model, word_count, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, generated.content, generated.model, countWords(generated.content), 'draft', timestamp, timestamp);
+    if (sheetsConfigured()) await upsertReviewsToSheets([findReview(id)]);
     logAutomation('generate_reply', 'success', generated.source === 'groq' ? 'Generated with Groq.' : 'Generated with local preview; configure GROQ_API_KEY for live AI.', id, { model: generated.model, source: generated.source });
     audit('generate_reply', 'admin', 'review', String(id), { model: generated.model });
     res.json({ reply: { id: Number(result.lastInsertRowid), content: generated.content, model: generated.model, word_count: countWords(generated.content), status: 'draft', source: generated.source } });
   } catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
 
-app.post('/api/reviews/:id/save-reply', (req, res) => {
+app.post('/api/reviews/:id/save-reply', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     const content = requiredText(req.body?.content);
@@ -127,17 +141,19 @@ app.post('/api/reviews/:id/save-reply', (req, res) => {
     if (replyId) db.prepare('UPDATE generated_replies SET content=?, word_count=?, status=?, updated_at=? WHERE id=? AND review_id=?').run(content, countWords(content), 'draft', new Date().toISOString(), replyId, id);
     else db.prepare('INSERT INTO generated_replies (review_id, content, model, word_count, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, content, 'manual-edit', countWords(content), 'draft', new Date().toISOString(), new Date().toISOString());
     const saved = latestDraft(id);
+    if (sheetsConfigured()) await upsertReviewsToSheets([findReview(id)]);
     logAutomation('save_reply', 'success', 'Reply draft saved.', id);
     res.json({ reply: saved });
   } catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
 
-app.post('/api/reviews/:id/approve', (req, res) => {
+app.post('/api/reviews/:id/approve', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     const replyId = positiveInt(req.body?.replyId);
     const changed = db.prepare("UPDATE generated_replies SET status='approved', updated_at=? WHERE id=? AND review_id=?").run(new Date().toISOString(), replyId, id);
     if (!changed.changes) { res.status(404).json({ error: 'Draft not found for this review.' }); return; }
+    if (sheetsConfigured()) await upsertReviewsToSheets([findReview(id)]);
     audit('approve_reply', 'admin', 'review', String(id), { replyId });
     res.json({ ok: true, reply: db.prepare('SELECT * FROM generated_replies WHERE id=?').get(replyId) });
   } catch (error) { res.status(400).json({ error: safeError(error) }); }
@@ -171,6 +187,7 @@ app.post('/api/reviews/batch/generate', async (req, res) => {
         const generated = await generateReply(review);
         const timestamp = new Date().toISOString();
         const inserted = db.prepare('INSERT INTO generated_replies (review_id, content, model, word_count, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, generated.content, generated.model, countWords(generated.content), 'draft', timestamp, timestamp);
+        if (sheetsConfigured()) await upsertReviewsToSheets([findReview(id)]);
         results.push({ id, ok: true, replyId: Number(inserted.lastInsertRowid), source: generated.source });
       } catch (error) { results.push({ id, ok: false, error: safeError(error) }); }
     }
@@ -185,11 +202,12 @@ app.post('/api/reviews/sync', async (_req, res) => {
 });
 
 app.get('/api/settings', (_req, res) => res.json({ settings: getSettings(), google: getGoogleStatus(), locations: listLocations(), groqConfigured: Boolean(process.env.GROQ_API_KEY) }));
-app.patch('/api/settings', (req, res) => {
+app.patch('/api/settings', async (req, res) => {
   const allowed = ['brand_description', 'tone', 'languages', 'reply_length', 'use_reviewer_name', 'polling_interval_minutes', 'auto_publish_positive', 'auto_publish_neutral', 'negative_requires_approval', 'batch_size', 'test_mode', 'groq_model', 'groq_temperature', 'groq_max_tokens'];
   const updates = req.body && typeof req.body === 'object' ? req.body : {};
   for (const key of allowed) if (typeof updates[key] === 'string') setSetting(key, updates[key]);
   audit('settings_update', 'admin', 'settings');
+  if (sheetsConfigured()) await upsertSettingsToSheets(getSettings());
   res.json({ settings: getSettings() });
 });
 app.post('/api/settings/groq/test', async (_req, res) => { try { res.json(await testGroqConnection()); } catch (error) { res.status(400).json({ ok: false, error: safeError(error) }); } });
@@ -216,17 +234,25 @@ app.get('/api/google/callback', async (req, res) => {
 app.get('/api/google/locations', (_req, res) => res.json({ locations: listLocations() }));
 app.post('/api/google/discover', async (_req, res) => {
   try {
-    const status = getGoogleStatus();
-    if (!status.account?.id) throw new Error('Connect Google before discovering locations.');
-    await discoverLocations(status.account.id);
+    const account = ensureConfiguredAccount();
+    await discoverLocations(account.id);
     res.json({ locations: listLocations() });
   } catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
-app.post('/api/google/select-location', (req, res) => {
-  try { selectLocation(positiveInt(req.body?.id)); res.json({ google: getGoogleStatus(), locations: listLocations() }); }
+app.post('/api/google/select-location', async (req, res) => {
+  try {
+    const id = positiveInt(req.body?.id);
+    selectLocation(id);
+    if (sheetsConfigured()) {
+      const selected = db.prepare('SELECT google_location_name, display_name, address FROM business_locations WHERE id=?').get(id) as any;
+      const locations = db.prepare('SELECT google_location_name, display_name, address, is_selected FROM business_locations ORDER BY display_name').all() as any[];
+      await upsertSettingsToSheets({ google_selected_location: selected?.google_location_name || '', google_business_locations: JSON.stringify(locations) });
+    }
+    res.json({ google: getGoogleStatus(), locations: listLocations() });
+  }
   catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
-app.post('/api/google/disconnect', (_req, res) => { disconnectGoogle(); audit('google_disconnect', 'admin'); res.json({ google: getGoogleStatus(), locations: [] }); });
+app.post('/api/google/disconnect', async (_req, res) => { disconnectGoogle(); if (sheetsConfigured()) await upsertSettingsToSheets({ google_selected_location: '', google_business_locations: '[]' }); audit('google_disconnect', 'admin'); res.json({ google: getGoogleStatus(), locations: [] }); });
 
 app.post('/api/automation/toggle', async (req, res) => {
   try {
@@ -254,8 +280,12 @@ app.use(express.static(clientDist));
 app.get('/*splat', (_req: Request, res: Response) => res.sendFile(path.join(clientDist, 'index.html')));
 app.use((error: unknown, _req: Request, res: Response, _next: unknown) => { console.error(error); res.status(500).json({ error: 'Internal server error.' }); });
 
-app.listen(port, () => {
-  console.log(`Chapter One Review Manager API listening on http://localhost:${port}`);
-  startScheduler();
-});
+export { app };
+
+if (process.env.VERCEL !== '1') {
+  app.listen(port, () => {
+    console.log(`Chapter One Review Manager API listening on http://localhost:${port}`);
+    startScheduler();
+  });
+}
 

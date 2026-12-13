@@ -20,6 +20,27 @@ npm run dev
 
 Open `http://localhost:5173`. In development, the first login accepts any non-empty password unless `ADMIN_PASSWORD` is set. Fixture records are marked `TEST FIXTURE` throughout the UI and are never sent to Google.
 
+## Vercel deployment
+
+This repository deploys as one Vercel project. The Vite output is `client/dist`; the Express app is exported through the root `api/index.ts` function and is reached through `/api/*`. The local SQL.js database is used only for local development. On Vercel, review/settings data is hydrated from and written back to Google Sheets.
+
+1. Import the repository into Vercel with the repository root as the project root.
+2. Add the variables from `.env.example` to Vercel Project Settings → Environment Variables for Preview and Production as appropriate.
+3. Deploy. Vercel Cron calls `/api/cron/sync` every 30 minutes; set `CRON_SECRET` so the route rejects non-cron callers.
+4. Set `GOOGLE_REDIRECT_URI` to `https://YOUR_DOMAIN/api/google/callback` after the domain is known.
+
+Vercel cannot safely persist an OAuth refresh token between serverless invocations, and secrets must not be written to Google Sheets. For this single-cafe deployment, complete Google OAuth once in a controlled setup environment and add the resulting offline token as the encrypted Vercel environment variable `GOOGLE_REFRESH_TOKEN`. The app then refreshes access tokens server-side.
+
+## Google Sheets setup
+
+1. In Google Cloud Console, create a service account and enable the Google Sheets API.
+2. Copy the service account email into `GOOGLE_SERVICE_ACCOUNT_EMAIL`.
+3. Create a spreadsheet and share it with that service account email as Editor.
+4. Copy the spreadsheet ID into `GOOGLE_SHEETS_SPREADSHEET_ID`.
+5. Add the private key as `GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY` in Vercel. Preserve newlines or use `\\n` escapes; the backend normalizes them.
+
+The backend creates and maintains four tabs: `Reviews`, `Reply History`, `Settings`, and `Sync Logs`. Review rows are upserted by `review_id`; history and logs are append-only. Service account keys, OAuth refresh tokens and Groq keys are never written to Sheets.
+
 ## Live Google setup
 
 1. Create a Google OAuth web client and add `http://localhost:4000/api/google/callback` as an authorized redirect URI.
