@@ -29,12 +29,13 @@ export function isAuthenticated(req: Request): boolean {
   if (!token) return false;
   const parts = token.split('.');
   if (parts.length !== 3) return false;
-  const [payload, signature] = parts;
+  const [createdAtStr, nonce, signature] = parts;
+  const payload = `${createdAtStr}.${nonce}`;
   const expected = crypto.createHmac('sha256', secret()).update(payload).digest('hex');
   const left = Buffer.from(signature);
   const right = Buffer.from(expected);
   if (left.length !== right.length || !crypto.timingSafeEqual(left, right)) return false;
-  const createdAt = Number(payload.split('.')[0]);
+  const createdAt = Number(createdAtStr);
   return Number.isFinite(createdAt) && createdAt + maxAgeMs > Date.now();
 }
 

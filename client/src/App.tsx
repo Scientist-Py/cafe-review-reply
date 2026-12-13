@@ -30,8 +30,8 @@ function App() {
   const showToast = (text: string, type: 'success' | 'error' | 'info' = 'success') => { setToast({ text, type }); window.setTimeout(() => setToast(null), 3600); };
   const refresh = async () => {
     try {
-      const [nextDashboard, nextSettings] = await Promise.all([api<Dashboard>('/api/dashboard'), api<{ settings: AppSettings }>('/api/settings')]);
-      setDashboard(nextDashboard); setSettings(nextSettings.settings);
+      const [nextDashboard, nextSettings] = await Promise.all([api<Dashboard>('/api/dashboard'), api<{ settings: AppSettings; groqConfigured?: boolean }>('/api/settings')]);
+      setDashboard(nextDashboard); setSettings({ ...nextSettings.settings, groqConfigured: String(Boolean(nextSettings.groqConfigured)) });
     } catch (error) { showToast(error instanceof Error ? error.message : 'Unable to refresh data.', 'error'); }
   };
 
