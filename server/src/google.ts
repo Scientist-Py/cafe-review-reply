@@ -1,0 +1,234 @@
+import crypto from 'node:crypto';
+import { google } from 'googleapis';
+import { db, getSetting, logAutomation, now } from './db.js';
+
+const scope = 'https://www.googleapis.com/auth/business.manage';
+
+type GoogleReview = {
+  name?: string;
+  reviewId?: string;
+  reviewer?: { displayName?: string; profilePhotoUri?: string };
+  starRating?: string | number;
+  comment?: string;
+  createTime?: string;
+  updateTime?: string;
+  reviewReply?: { comment?: string; updateTime?: string; reviewReplyState?: string; policyViolation?: string };
+};
+
+function encryptionKey(): Buffer {
+  return crypto.createHash('sha256').update(process.env.SESSION_SECRET || 'local-development-secret-change-me').digest();
+}
+
+function encrypt(value: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  return `${iv.toString('base64')}.${cipher.getAuthTag().toString('base64')}.${encrypted.toString('base64')}`;
+}
+
+function decrypt(value: string): string {
+  const [iv, tag, encrypted] = value.split('.').map((part) => Buffer.from(part, 'base64'));
+  const decipher = crypto.createDecipheriv('aes-256-gcm', encryptionKey(), iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+}
+
+function oauthClient() {
+  if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET || !process.env.GOOGLE_REDIRECT_URI) {
+    throw new Error('Google OAuth is not configured. Add GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI.');
+  }
+  return new google.auth.OAuth2(process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_SECRET, process.env.GOOGLE_REDIRECT_URI);
+}
+
+function apiBase(): string { return process.env.GOOGLE_REVIEWS_API_BASE_URL || 'https://businessprofilereviews.googleapis.com/v1alpha'; }
+
+export function googleConfigured(): boolean {
+  return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && process.env.GOOGLE_REDIRECT_URI);
+}
+
+export function buildGoogleAuthUrl(state: string): string {
+  const client = oauthClient();
+  return client.generateAuthUrl({ access_type: 'offline', prompt: 'consent', scope: [scope], state });
+}
+
+export async function finishGoogleOAuth(code: string): Promise<void> {
+  const client = oauthClient();
+  const { tokens } = await client.getToken(code);
+  client.setCredentials(tokens);
+  const oauth2 = google.oauth2({ version: 'v2', auth: client });
+  const profile = await oauth2.userinfo.get();
+  const accountName = `oauth:${profile.data.id || profile.data.email || 'connected'}`;
+  const timestamp = now();
+  const existing = db.prepare('SELECT id FROM google_accounts WHERE google_account_name = ?').get(accountName) as { id: number } | undefined;
+  let accountId = existing?.id;
+  if (accountId) {
+    db.prepare('UPDATE google_accounts SET email=?, access_token_encrypted=?, refresh_token_encrypted=COALESCE(?, refresh_token_encrypted), token_expiry=?, scopes=?, status=?, updated_at=? WHERE id=?').run(profile.data.email || null, tokens.access_token ? encrypt(tokens.access_token) : null, tokens.refresh_token ? encrypt(tokens.refresh_token) : null, tokens.expiry_date ? new Date(tokens.expiry_date).toISOString() : null, (tokens.scope || scope), 'connected', timestamp, accountId);
+  } else {
+    const result = db.prepare('INSERT INTO google_accounts (google_account_name, email, access_token_encrypted, refresh_token_encrypted, token_expiry, scopes, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(accountName, profile.data.email || null, tokens.access_token ? encrypt(tokens.access_token) : null, tokens.refresh_token ? encrypt(tokens.refresh_token) : null, tokens.expiry_date ? new Date(tokens.expiry_date).toISOString() : null, (tokens.scope || scope), 'connected', timestamp, timestamp);
+    accountId = Number(result.lastInsertRowid);
+  }
+  await discoverLocations(accountId);
+}
+
+async function getAccount(): Promise<any> {
+  const account = db.prepare('SELECT * FROM google_accounts ORDER BY updated_at DESC LIMIT 1').get() as any;
+  if (!account) throw new Error('Connect a Google account before using Business Profile features.');
+  return account;
+}
+
+async function accessToken(account: any): Promise<string> {
+  let token = account.access_token_encrypted ? decrypt(account.access_token_encrypted) : '';
+  const expired = !account.token_expiry || new Date(account.token_expiry).getTime() <= Date.now() + 60_000;
+  if (expired && account.refresh_token_encrypted) {
+    const client = oauthClient();
+    client.setCredentials({ refresh_token: decrypt(account.refresh_token_encrypted) });
+    const response = await client.getAccessToken();
+    token = response.token || token;
+    const expiry = client.credentials.expiry_date ? new Date(client.credentials.expiry_date).toISOString() : account.token_expiry;
+    db.prepare('UPDATE google_accounts SET access_token_encrypted=?, token_expiry=?, status=?, updated_at=? WHERE id=?').run(token ? encrypt(token) : null, expiry, 'connected', now(), account.id);
+  }
+  if (!token) throw new Error('Google access token is unavailable. Reconnect Google.');
+  return token;
+}
+
+async function googleFetch(url: string, init: RequestInit = {}, retry = true): Promise<any> {
+  const account = await getAccount();
+  const token = await accessToken(account);
+  const response = await fetch(url, { ...init, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(init.headers || {}) } });
+  if (response.status === 401 && retry && account.refresh_token_encrypted) {
+    db.prepare('UPDATE google_accounts SET token_expiry=? WHERE id=?').run(new Date(0).toISOString(), account.id);
+    return googleFetch(url, init, false);
+  }
+  const text = await response.text();
+  let body: any = {};
+  try { body = text ? JSON.parse(text) : {}; } catch { body = { raw: text }; }
+  if (!response.ok) {
+    const detail = body?.error?.message || body?.error?.status || response.statusText || 'Google API request failed';
+    throw new Error(`Google API ${response.status}: ${detail}`);
+  }
+  return body;
+}
+
+export async function discoverLocations(accountId: number): Promise<void> {
+  const account = db.prepare('SELECT * FROM google_accounts WHERE id=?').get(accountId) as any;
+  const token = await accessToken(account);
+  const accountResponse = await fetch('https://mybusinessaccountmanagement.googleapis.com/v1/accounts', { headers: { Authorization: `Bearer ${token}` } });
+  const accountBody = await accountResponse.json() as any;
+  if (!accountResponse.ok) throw new Error(`Google account discovery failed: ${accountBody?.error?.message || accountResponse.statusText}`);
+  const accounts = accountBody.accounts || [];
+  const insert = db.prepare('INSERT INTO business_locations (google_account_id, google_location_name, display_name, address, is_selected, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?) ON CONFLICT(google_location_name) DO UPDATE SET display_name=excluded.display_name, address=excluded.address, updated_at=excluded.updated_at');
+  for (const businessAccount of accounts) {
+    const locationsUrl = `https://mybusinessbusinessinformation.googleapis.com/v1/${businessAccount.name}/locations?readMask=name,title,storefrontAddress&pageSize=100`;
+    const response = await fetch(locationsUrl, { headers: { Authorization: `Bearer ${token}` } });
+    const body = await response.json() as any;
+    if (!response.ok) throw new Error(`Google location discovery failed: ${body?.error?.message || response.statusText}`);
+    for (const location of body.locations || []) {
+      const address = location.storefrontAddress?.addressLines?.join(', ') || location.storefrontAddress?.locality || null;
+      insert.run(accountId, location.name, location.title || location.name, address, now(), now());
+    }
+  }
+}
+
+function ratingNumber(value: string | number | undefined): number {
+  if (typeof value === 'number') return value;
+  return ({ ONE: 1, TWO: 2, THREE: 3, FOUR: 4, FIVE: 5 } as Record<string, number>)[value || ''] || 3;
+}
+
+function sentimentFor(rating: number): string { return rating >= 4 ? 'positive' : rating <= 2 ? 'negative' : 'neutral'; }
+
+function upsertReview(review: GoogleReview, locationName: string): void {
+  const googleId = review.reviewId || review.name?.split('/').pop();
+  if (!googleId) return;
+  const rating = ratingNumber(review.starRating);
+  const ownerReply = review.reviewReply?.comment || null;
+  const state = review.reviewReply?.reviewReplyState || null;
+  const timestamp = now();
+  db.prepare(`INSERT INTO reviews (google_review_id, google_location_name, reviewer_name, reviewer_photo_url, star_rating, review_text, review_created_at, review_updated_at, owner_reply_text, owner_reply_updated_at, owner_reply_state, sentiment, language, reply_status, is_fixture, imported_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    ON CONFLICT(google_review_id) DO UPDATE SET google_location_name=excluded.google_location_name, reviewer_name=excluded.reviewer_name, reviewer_photo_url=excluded.reviewer_photo_url, star_rating=excluded.star_rating, review_text=excluded.review_text, review_created_at=excluded.review_created_at, review_updated_at=excluded.review_updated_at, owner_reply_text=excluded.owner_reply_text, owner_reply_updated_at=excluded.owner_reply_updated_at, owner_reply_state=excluded.owner_reply_state, sentiment=excluded.sentiment, language=excluded.language, reply_status=excluded.reply_status, updated_at=excluded.updated_at`).run(
+      googleId, locationName, review.reviewer?.displayName || null, review.reviewer?.profilePhotoUri || null, rating, review.comment || '', review.createTime || timestamp, review.updateTime || review.createTime || timestamp, ownerReply, review.reviewReply?.updateTime || null, state, sentimentFor(rating), 'en', ownerReply ? (state === 'PENDING' ? 'pending' : state === 'REJECTED' ? 'failed' : 'replied') : 'unanswered', timestamp, timestamp
+    );
+}
+
+export async function syncReviews(): Promise<{ count: number; total: number }> {
+  const location = db.prepare('SELECT * FROM business_locations WHERE is_selected=1 LIMIT 1').get() as any;
+  if (!location) throw new Error('Select a Business Profile location before syncing reviews.');
+  const job = db.prepare('INSERT INTO review_sync_jobs (job_type, status, started_at) VALUES (?, ?, ?)').run('historical', 'running', now());
+  let pageToken = '';
+  let count = 0;
+  let total = 0;
+  try {
+    do {
+      const params = new URLSearchParams({ pageSize: '50', orderBy: 'updateTime desc' });
+      if (pageToken) params.set('pageToken', pageToken);
+      const body = await googleFetch(`${apiBase()}/${location.google_location_name}/reviews?${params.toString()}`);
+      total = Number(body.totalSize || total);
+      for (const review of (body.reviews || []) as GoogleReview[]) { upsertReview(review, location.google_location_name); count += 1; }
+      pageToken = body.nextPageToken || '';
+      db.prepare('UPDATE review_sync_jobs SET page_token=?, processed_count=?, total_count=? WHERE id=?').run(pageToken || null, count, total, job.lastInsertRowid);
+    } while (pageToken);
+    db.prepare('UPDATE review_sync_jobs SET status=?, finished_at=?, processed_count=?, total_count=? WHERE id=?').run('completed', now(), count, total, job.lastInsertRowid);
+    logAutomation('review_sync', 'success', `Synchronized ${count} reviews from Google`, undefined, { total });
+    return { count, total };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Google synchronization failed';
+    db.prepare('UPDATE review_sync_jobs SET status=?, finished_at=?, error_message=? WHERE id=?').run('failed', now(), message, job.lastInsertRowid);
+    logAutomation('review_sync', 'failed', message);
+    throw error;
+  }
+}
+
+export async function publishReply(review: any, content: string, generatedReplyId?: number): Promise<{ state: string; message: string }> {
+  if (review.is_fixture) throw new Error('Test fixtures are local only and cannot be published to Google.');
+  if (!review.google_location_name) throw new Error('This review has no Google location resource.');
+  const endpoint = `${apiBase()}/${review.google_location_name}/reviews/${review.google_review_id}/reply`;
+  const attemptedAt = now();
+  const inserted = db.prepare('INSERT INTO published_replies (review_id, generated_reply_id, google_reply_text, verification_state, attempted_at) VALUES (?, ?, ?, ?, ?)').run(review.id, generatedReplyId || null, content, 'pending', attemptedAt);
+  try {
+    await googleFetch(endpoint, { method: 'PATCH', body: JSON.stringify({ comment: content }) });
+    const verified = await googleFetch(endpoint.replace('/reply', ''));
+    const reply = verified.reviewReply;
+    const state = reply?.reviewReplyState || 'PENDING';
+    const normalized = state === 'APPROVED' ? 'approved' : state === 'REJECTED' ? 'rejected' : 'pending';
+    db.prepare('UPDATE published_replies SET verification_state=?, google_state=?, verified_at=?, error_message=? WHERE id=?').run(normalized, state, now(), state === 'REJECTED' ? (reply?.policyViolation || 'Google moderation rejected this reply.') : null, inserted.lastInsertRowid);
+    db.prepare('UPDATE reviews SET owner_reply_text=?, owner_reply_updated_at=?, owner_reply_state=?, reply_status=?, updated_at=? WHERE id=?').run(reply?.comment || content, reply?.updateTime || now(), state, normalized === 'approved' ? 'replied' : normalized === 'rejected' ? 'failed' : 'pending', now(), review.id);
+    logAutomation('publish_reply', normalized, `Google reply verification state: ${state}`, review.id);
+    return { state: normalized, message: `Reply submitted and verified as ${state}.` };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Reply publication failed';
+    db.prepare('UPDATE published_replies SET verification_state=?, error_message=? WHERE id=?').run('failed', message, inserted.lastInsertRowid);
+    db.prepare('UPDATE reviews SET reply_status=?, updated_at=? WHERE id=?').run('failed', now(), review.id);
+    logAutomation('publish_reply', 'failed', message, review.id);
+    throw error;
+  }
+}
+
+export function getGoogleStatus(): any {
+  const account = db.prepare('SELECT id, email, status, scopes, token_expiry, updated_at FROM google_accounts ORDER BY updated_at DESC LIMIT 1').get() as any;
+  const location = db.prepare('SELECT id, google_location_name, display_name, address, is_selected FROM business_locations WHERE is_selected=1 LIMIT 1').get() as any;
+  return {
+    configured: googleConfigured(),
+    connected: Boolean(account && account.status === 'connected'),
+    account: account || null,
+    selectedLocation: location || null,
+    apiAccess: googleConfigured() ? 'not_verified' : 'not_configured',
+    scope
+  };
+}
+
+export function listLocations(): any[] { return db.prepare('SELECT id, google_location_name, display_name, address, is_selected FROM business_locations ORDER BY display_name').all() as any[]; }
+
+export function selectLocation(id: number): void {
+  const transaction = db.transaction(() => {
+    db.prepare('UPDATE business_locations SET is_selected=0, updated_at=?').run(now());
+    db.prepare('UPDATE business_locations SET is_selected=1, updated_at=? WHERE id=?').run(now(), id);
+  });
+  transaction();
+}
+
+export function disconnectGoogle(): void {
+  db.transaction(() => {
+    db.prepare('DELETE FROM business_locations').run();
+    db.prepare('DELETE FROM google_accounts').run();
+  })();
+}
